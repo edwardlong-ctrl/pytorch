@@ -2,16 +2,53 @@
 
 set -ex
 
+# nvcc 13.3+ injects --simt-only into the cicc command, which the prebuilt
+# sccache 0.16.0 mis-parses (skips the device compile, leaving
+# "fatbinary: Could not open input file '*.cubin'"). Build sccache from source
+# with the fix for those toolkits.
+sccache_needs_source_build() {
+  local ver="${CUDA_VERSION:-}"
+  [ -n "$ver" ] || return 1
+  local major minor
+  major=$(echo "$ver" | cut -d. -f1)
+  minor=$(echo "$ver" | cut -d. -f2)
+  [ "$major" -gt 13 ] || { [ "$major" -eq 13 ] && [ "$minor" -ge 3 ]; }
+}
+
+# Build sccache from source at v0.16.0 with the nvcc 13.3 dryrun-parsing fix
+# backported from mozilla/sccache#2722 (see
+# patches/sccache-nvcc-13.3-dryrun-parsing.patch). Drop this once a sccache
+# release including that fix is available.
+build_sccache_from_source() {
+  local VERSION=0.16.0
+  echo "Building sccache ${VERSION} from source with CUDA 13.3+ cicc parser fix"
+  apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev curl git ca-certificates
+  curl https://sh.rustup.rs -sSf | sh -s -- -y
+  # shellcheck disable=SC1091
+  . "$HOME/.cargo/env"
+  git clone --depth 1 --branch "v${VERSION}" https://github.com/mozilla/sccache /tmp/sccache
+  git -C /tmp/sccache apply /opt/cache/patches/sccache-nvcc-13.3-dryrun-parsing.patch
+  cargo build --manifest-path /tmp/sccache/Cargo.toml --release --features="dist-client dist-server"
+  cp /tmp/sccache/target/release/sccache /opt/cache/bin
+  cp /tmp/sccache/target/release/sccache-dist /opt/cache/bin
+  chmod a+x /opt/cache/bin/sccache /opt/cache/bin/sccache-dist
+  rm -rf /tmp/sccache "$HOME/.cargo" "$HOME/.rustup"
+}
+
 install_ubuntu() {
-  ARCH=$(uname -m)
-  VERSION=0.16.0
-  FEATURES="sccache sccache-dist"
-  echo "Downloading sccache binaries from GitHub mozilla/sccache release"
-  for feature in $FEATURES; do
-    curl --retry 3 -fsSL https://github.com/mozilla/sccache/releases/download/v${VERSION}/${feature}-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz | \
-      tar -xz -C /opt/cache/bin --strip-components=1 ${feature}-v${VERSION}-${ARCH}-unknown-linux-musl/${feature}
-    chmod a+x /opt/cache/bin/${feature}
-  done
+  if sccache_needs_source_build; then
+    build_sccache_from_source
+  else
+    ARCH=$(uname -m)
+    VERSION=0.16.0
+    FEATURES="sccache sccache-dist"
+    echo "Downloading sccache binaries from GitHub mozilla/sccache release"
+    for feature in $FEATURES; do
+      curl --retry 3 -fsSL https://github.com/mozilla/sccache/releases/download/v${VERSION}/${feature}-v${VERSION}-${ARCH}-unknown-linux-musl.tar.gz | \
+        tar -xz -C /opt/cache/bin --strip-components=1 ${feature}-v${VERSION}-${ARCH}-unknown-linux-musl/${feature}
+      chmod a+x /opt/cache/bin/${feature}
+    done
+  fi
 
   echo "Downloading old sccache binary from S3 repo for PCH builds"
   curl --retry 3 https://s3.amazonaws.com/ossci-linux/sccache -o /opt/cache/bin/sccache-0.2.14a
