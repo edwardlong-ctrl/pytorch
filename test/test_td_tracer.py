@@ -8,15 +8,22 @@ import textwrap
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
 
 from td_tracer import (
     _atomic_write_json,
     _run_dir,
+    finalize_td_tracer,
     merge_td_tracer_fragments,
     TD_TRACER_CURRENT_TEST_ENV,
+    TD_TRACER_DEFER_MERGE_ENV,
     TD_TRACER_RUN_ID_ENV,
     TDTracer,
 )
+from tools.testing.merge_td_tracer import merge_td_tracer_outputs
 
 from torch.testing._internal.common_utils import run_tests, TestCase
 
@@ -52,14 +59,25 @@ def pytest_configure(config):
                 textwrap.dedent(contents), encoding="utf-8"
             )
 
-    def _subprocess_env(self, run_id: str | None = None) -> dict[str, str]:
+    def _subprocess_env(
+        self,
+        run_id: str | None = None,
+        *,
+        defer_merge: bool = False,
+        parent_test: str | None = None,
+    ) -> dict[str, str]:
         env = os.environ.copy()
         env.pop(TD_TRACER_CURRENT_TEST_ENV, None)
+        env.pop(TD_TRACER_DEFER_MERGE_ENV, None)
         env.pop("PYTEST_XDIST_TESTRUNUID", None)
         if run_id is None:
             env.pop(TD_TRACER_RUN_ID_ENV, None)
         else:
             env[TD_TRACER_RUN_ID_ENV] = run_id
+        if defer_merge:
+            env[TD_TRACER_DEFER_MERGE_ENV] = "1"
+        if parent_test is not None:
+            env[TD_TRACER_CURRENT_TEST_ENV] = parent_test
         env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, [str(REPO_ROOT / "test"), env.get("PYTHONPATH")])
@@ -73,13 +91,14 @@ def pytest_configure(config):
         conftest_extra: str = "",
         extra_args: tuple[str, ...] = (),
         expected_returncode: int = 0,
+        parent_test: str | None = None,
     ) -> dict:
         with TemporaryDirectory() as tmp_dir:
             project_dir = Path(tmp_dir)
             self._write_project(project_dir, files, conftest_extra)
 
             output_path = project_dir / "td.json"
-            env = self._subprocess_env()
+            env = self._subprocess_env(parent_test=parent_test)
             test_files = sorted(
                 filename for filename in files if filename.startswith("test_")
             )
@@ -217,6 +236,22 @@ def pytest_sessionstart(session):
         self.assertEqual(artifact["coverage_by_test"], {"test_zero.py::test_zero": []})
         self.assertNotIn("global_coverage", artifact)
 
+    def test_no_tests_collected_is_successful(self):
+        artifact = self._run_project(
+            {
+                "test_zero.py": """
+def test_zero():
+    pass
+"""
+            },
+            extra_args=("-k", "missing"),
+            expected_returncode=int(pytest.ExitCode.NO_TESTS_COLLECTED),
+        )
+
+        self.assertTrue(artifact["complete"])
+        self.assertTrue(artifact["successful"])
+        self.assertTrue(artifact["usable"])
+
     def test_shared_collection_coverage_is_scoped_to_session_tests(self):
         artifact = self._run_project(
             {
@@ -252,6 +287,71 @@ def pytest_collection_modifyitems(items):
         coverage = artifact["coverage_by_test"]
         self.assertEqual(coverage["test_one.py::test_one"], ["torch/_environment.py"])
         self.assertEqual(coverage["test_two.py::test_two"], ["torch/_environment.py"])
+
+    def test_parent_test_collects_child_dependencies(self):
+        artifact = self._run_project(
+            {
+                "test_one.py": """
+def test_one():
+    from torch._dynamo.current_scope_id import current_scope_id
+    current_scope_id()
+"""
+            },
+            parent_test="logical-suite",
+        )
+
+        dependency = "torch/_dynamo/current_scope_id.py"
+        self.assertIn(dependency, artifact["coverage_by_test"]["logical-suite"])
+        self.assertIn(dependency, artifact["coverage_by_test"]["test_one.py::test_one"])
+
+    def test_xdoctest_dependencies_include_logical_parent(self):
+        with TemporaryDirectory() as tmp_dir:
+            project_dir = Path(tmp_dir)
+            self._write_project(
+                project_dir,
+                {
+                    "example.py": """
+def example():
+    \"\"\"
+    Example:
+        >>> from torch._dynamo.current_scope_id import current_scope_id
+        >>> current_scope_id()
+    \"\"\"
+"""
+                },
+            )
+            output_path = project_dir / "td.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-p",
+                    "xdoctest.plugin",
+                    "example.py",
+                    "--xdoctest-modules",
+                    "--td-tracer",
+                    str(output_path),
+                ],
+                cwd=project_dir,
+                env=self._subprocess_env("xdoctest", parent_test="doctests"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+            with output_path.open(encoding="utf-8") as input_file:
+                artifact = json.load(input_file)
+
+        dependency = "torch/_dynamo/current_scope_id.py"
+        self.assertIn(dependency, artifact["coverage_by_test"]["doctests"])
+        xdoctest_items = [
+            test
+            for test in artifact["coverage_by_test"]
+            if test.startswith("example.py::")
+        ]
+        self.assertEqual(len(xdoctest_items), 1)
+        self.assertIn(dependency, artifact["coverage_by_test"][xdoctest_items[0]])
 
     def test_incomplete_run_is_not_usable(self):
         artifact = self._run_project(
@@ -323,6 +423,42 @@ def test_two():
         self.assertEqual(len(artifact["participants"]), 2)
         self.assertTrue(artifact["usable"])
 
+    def test_deferred_merge_only_writes_fragments(self):
+        with TemporaryDirectory() as tmp_dir:
+            project_dir = Path(tmp_dir)
+            self._write_project(
+                project_dir,
+                {
+                    "test_one.py": """
+def test_one():
+    pass
+"""
+                },
+            )
+            output_path = project_dir / "td.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "test_one.py",
+                    "--td-tracer",
+                    str(output_path),
+                ],
+                cwd=project_dir,
+                env=self._subprocess_env("deferred", defer_merge=True),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+            self.assertFalse(output_path.exists())
+
+            artifact = merge_td_tracer_fragments(output_path, "deferred")
+
+        self.assertTrue(artifact["usable"])
+        self.assertEqual(set(artifact["coverage_by_test"]), {"test_one.py::test_one"})
+
 
 class TestTDTracerArtifacts(TestCase):
     def _fragment(
@@ -342,6 +478,35 @@ class TestTDTracerArtifacts(TestCase):
             "exit_status": 0,
             "complete": True,
             "environment": {"python": "test", "revision": "revision"},
+            "coverage_by_test": coverage,
+        }
+
+    def _shard_output(
+        self,
+        run_id: str,
+        coverage: dict[str, list[str]],
+        *,
+        complete: bool = True,
+        successful: bool = True,
+    ) -> dict:
+        return {
+            "schema_version": 4,
+            "run_id": run_id,
+            "complete": complete,
+            "successful": successful,
+            "usable": complete and successful,
+            "running_participants": [],
+            "participants": [
+                {
+                    "complete": complete,
+                    "exit_status": 0 if successful else 1,
+                    "participant_id": run_id,
+                    "pid": 1,
+                    "session_id": run_id,
+                    "worker_id": "test",
+                }
+            ],
+            "environments": [{"python": "3.12", "revision": "revision"}],
             "coverage_by_test": coverage,
         }
 
@@ -399,6 +564,21 @@ class TestTDTracerArtifacts(TestCase):
             with output_path.open(encoding="utf-8") as input_file:
                 self.assertEqual(json.load(input_file), {"old": True})
 
+    def test_outer_test_failure_marks_output_unusable(self):
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "td.json"
+            run_id = "run"
+            _atomic_write_json(
+                _run_dir(output_path, run_id) / "participant.json",
+                self._fragment(run_id, "participant", {}),
+            )
+
+            artifact = finalize_td_tracer(output_path, run_id, test_successful=False)
+
+        self.assertFalse(artifact["complete"])
+        self.assertFalse(artifact["successful"])
+        self.assertFalse(artifact["usable"])
+
     def test_python_path_requires_canonical_root_containment(self):
         with TemporaryDirectory() as tmp_dir:
             repo_root = Path(tmp_dir)
@@ -421,6 +601,98 @@ class TestTDTracerArtifacts(TestCase):
             self.assertIsNone(
                 tracer._relative_python_path(f"{torch_file}:generated_code")
             )
+
+    def test_merge_ci_shard_outputs(self):
+        with TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            outputs = [
+                self._shard_output("one", {"test_a": ["torch/a.py"]}),
+                self._shard_output(
+                    "two",
+                    {
+                        "test_a": ["torch/b.py"],
+                        "test_zero": [],
+                    },
+                ),
+            ]
+            paths = []
+            for index, output in enumerate(outputs):
+                path = tmp_path / f"shard-{index}.json"
+                _atomic_write_json(path, output)
+                paths.append(path)
+
+            merged = merge_td_tracer_outputs(paths, "ci-run", {"one", "two"})
+
+        self.assertTrue(merged["usable"])
+        self.assertEqual(merged["run_id"], "ci-run")
+        self.assertEqual(
+            merged["coverage_by_test"],
+            {
+                "test_a": ["torch/a.py", "torch/b.py"],
+                "test_zero": [],
+            },
+        )
+        self.assertEqual(
+            [participant["participant_id"] for participant in merged["participants"]],
+            ["one", "two"],
+        )
+
+    def test_merge_ci_shard_outputs_requires_every_shard(self):
+        with TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "shard.json"
+            _atomic_write_json(
+                path,
+                self._shard_output("shard", {}),
+            )
+            merged = merge_td_tracer_outputs([path], "ci-run", {"shard", "missing"})
+
+        self.assertFalse(merged["complete"])
+        self.assertFalse(merged["successful"])
+        self.assertFalse(merged["usable"])
+
+    def test_merge_ci_shard_outputs_rejects_stale_attempt(self):
+        with TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            paths = []
+            for run_id in ("run-2-default-1", "run-1-default-2"):
+                path = tmp_path / f"{run_id}.json"
+                _atomic_write_json(path, self._shard_output(run_id, {}))
+                paths.append(path)
+
+            merged = merge_td_tracer_outputs(
+                paths,
+                "run-2",
+                {"run-2-default-1", "run-2-default-2"},
+            )
+
+        self.assertFalse(merged["complete"])
+        self.assertFalse(merged["successful"])
+        self.assertFalse(merged["usable"])
+
+    def test_merge_ci_shard_outputs_rejects_malformed_input(self):
+        with TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "shard.json"
+            output = self._shard_output("shard", {})
+            del output["environments"]
+            _atomic_write_json(path, output)
+
+            with self.assertRaisesRegex(ValueError, "environments"):
+                merge_td_tracer_outputs([path], "ci-run", {"shard"})
+
+    def test_custom_pytest_requires_tracer_fragment(self):
+        from run_test import _run_custom_pytest
+
+        with TemporaryDirectory() as tmp_dir:
+            output_path = Path(tmp_dir) / "td.json"
+            env = {
+                "PYTORCH_TD_TRACER_OUTPUT": str(output_path),
+                "PYTORCH_TD_TRACER_RUN_ID": "run",
+            }
+            options = SimpleNamespace(additional_args=[])
+            with patch("run_test.shell", return_value=0):
+                return_code = _run_custom_pytest([], tmp_dir, options, env)
+
+        self.assertEqual(return_code, 1)
 
 
 if __name__ == "__main__":

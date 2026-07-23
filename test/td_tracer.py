@@ -27,12 +27,17 @@ if TYPE_CHECKING:
 TD_TRACER_OPTION_NAME = "td_tracer"
 TD_TRACER_RUN_ID_ENV = "PYTORCH_TD_TRACER_RUN_ID"
 TD_TRACER_CURRENT_TEST_ENV = "PYTORCH_TD_TRACER_CURRENT_TEST"
+TD_TRACER_DEFER_MERGE_ENV = "PYTORCH_TD_TRACER_DEFER_MERGE"
 
 _SCHEMA_VERSION = 4
 _TOOL_ID = 4
 _WORKER_OUTPUT_KEY = "td_tracer_fragment"
 _WORKER_RUN_ID_KEY = "td_tracer_run_id"
 _WORKER_PARTICIPANT_ID_KEY = "td_tracer_participant_id"
+_SUCCESSFUL_EXIT_CODES = {
+    int(pytest.ExitCode.OK),
+    int(pytest.ExitCode.NO_TESTS_COLLECTED),
+}
 
 
 def td_tracer_arguments(parser: Parser) -> None:
@@ -129,7 +134,7 @@ def merge_td_tracer_fragments(
             and all(fragment["complete"] for fragment in fragments)
         )
         successful = bool(fragments) and all(
-            fragment["exit_status"] == int(pytest.ExitCode.OK) for fragment in fragments
+            fragment["exit_status"] in _SUCCESSFUL_EXIT_CODES for fragment in fragments
         )
         merged = {
             "schema_version": _SCHEMA_VERSION,
@@ -150,6 +155,19 @@ def merge_td_tracer_fragments(
         return merged
 
 
+def finalize_td_tracer(
+    output_path: str | os.PathLike[str], run_id: str, test_successful: bool
+) -> dict[str, Any]:
+    merged = merge_td_tracer_fragments(output_path, run_id)
+    if test_successful:
+        return merged
+    merged["complete"] = False
+    merged["successful"] = False
+    merged["usable"] = False
+    _atomic_write_json(Path(output_path).resolve(), merged)
+    return merged
+
+
 class TDTracer:
     def __init__(self, config: Config) -> None:
         if not hasattr(sys, "monitoring"):
@@ -161,16 +179,20 @@ class TDTracer:
 
         self._config = config
         self._out_path = Path(config.getoption(TD_TRACER_OPTION_NAME)).resolve()
+        self._defer_merge = os.environ.get(TD_TRACER_DEFER_MERGE_ENV) == "1"
         self._torch_dir = Path(torch_spec.origin).resolve().parent
         self._repo_root = self._torch_dir.parent
         self._python_roots = (self._torch_dir,)
         self._code_paths: dict[CodeType, str | None] = {}
         self._current_test: str | None = None
+        self._parent_test = os.environ.get(TD_TRACER_CURRENT_TEST_ENV)
         self._collection_target: Path | None = None
         self._collecting = False
         self._shared_collection_coverage: set[str] = set()
         self._collection_coverage: dict[Path, set[str]] = collections.defaultdict(set)
         self._coverage_by_test: dict[str, set[str]] = collections.defaultdict(set)
+        if self._parent_test is not None:
+            self._coverage_by_test.setdefault(self._parent_test, set())
         self._fixture_coverage: dict[object, set[str]] = collections.defaultdict(set)
         self._fixture_consumers: dict[object, set[str]] = collections.defaultdict(set)
         self._active_fixture_setups: list[object] = []
@@ -230,7 +252,11 @@ class TDTracer:
                 "state": "running",
             },
         )
-        merge_td_tracer_fragments(self._out_path, self._run_id)
+        self._merge_fragments()
+
+    def _merge_fragments(self) -> None:
+        if not self._defer_merge:
+            merge_td_tracer_fragments(self._out_path, self._run_id)
 
     def _release_tool(self) -> None:
         try:
@@ -411,7 +437,7 @@ class TDTracer:
                 "state": "running",
             },
         )
-        merge_td_tracer_fragments(self._out_path, self._run_id)
+        self._merge_fragments()
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_testnodedown(self, node, error) -> None:
@@ -421,7 +447,7 @@ class TDTracer:
         participant_id = fragment["participant_id"]
         _atomic_write_json(self._fragment_dir / f"{participant_id}.json", fragment)
         (self._fragment_dir / f"{participant_id}.running").unlink(missing_ok=True)
-        merge_td_tracer_fragments(self._out_path, self._run_id)
+        self._merge_fragments()
 
     def pytest_sessionfinish(self, session, exitstatus):
         self._apply_shared_coverage()
@@ -432,7 +458,7 @@ class TDTracer:
 
         _atomic_write_json(self._fragment_path, fragment)
         self._running_path.unlink(missing_ok=True)
-        merge_td_tracer_fragments(self._out_path, self._run_id)
+        self._merge_fragments()
 
     def pytest_unconfigure(self, config: Config) -> None:
         self._release_tool()
@@ -456,6 +482,8 @@ class TDTracer:
                 destinations.append(self._collection_coverage[self._collection_target])
             elif self._collecting and self._current_test is None:
                 destinations.append(self._shared_collection_coverage)
+        if self._parent_test is not None:
+            destinations.append(self._coverage_by_test[self._parent_test])
 
         added = False
         for destination in destinations:
