@@ -1739,7 +1739,13 @@ class _PrecompileApi:
         python_code = compiled.to_python_code()
         return python_code, compiled.to_cache_bytes(python_code)
 
-    def load(self, python_code: str, cache: bytes) -> Callable[..., object]:
+    def load(
+        self,
+        python_code: str,
+        cache: bytes,
+        *,
+        allow_stale_cache: bool = False,
+    ) -> Callable[..., object]:
         """Reconstruct a runnable from ``(python_code, cache)`` from precompile.
 
         The driver runs from ``python_code`` -- the single source of truth for the whole
@@ -1763,6 +1769,17 @@ class _PrecompileApi:
         ``precompile()`` calls. A cache whose ``format``/``version`` does not match (a
         foreign or different-build envelope) is NOT fatal: the cache is acceleration
         only, so ``load`` degrades to JIT'ing from ``python_code`` rather than crashing.
+
+        ``allow_stale_cache`` downgrades the ``code_hash`` mismatch from fatal to a
+        warning: the (edited) ``python_code`` is still exec'd for correctness and the
+        cache -- which is acceleration only -- is still used to prime kernels
+        best-effort, with any kernels the edited source no longer references simply
+        left unused. This is the ejectable-compilation contract behind
+        ``torch.compiler.export_python``, where ``python_code`` is meant to be
+        hand-edited (which changes its ``code_hash``) and the caller owns the edited
+        source's correctness. The ``backend`` mismatch stays fatal even under
+        ``allow_stale_cache`` -- that signals a genuinely wrong (python_code, cache)
+        pairing, not an edit.
         """
         # Unpickling the cache references classes in AOTAutograd's runtime; import
         # dynamo first so that import completes in a non-circular order (otherwise
@@ -1806,16 +1823,31 @@ class _PrecompileApi:
                         f"python_code backend {backend!r}; the cache and python_code "
                         "came from different precompile() calls."
                     )
-                # Reject a cache whose code_hash does not match this python_code (a
-                # mismatched pairing); see Note [precompile programming model], invariant 7.
+                # A cache whose code_hash does not match this python_code is a
+                # mismatched pairing (see Note [precompile programming model],
+                # invariant 7). By default that is fatal. Under allow_stale_cache the
+                # mismatch is expected -- python_code was hand-edited -- so it is
+                # downgraded to a warning: the edited source is exec'd for correctness
+                # and this cache still primes kernels best-effort below.
                 expected_code_hash = hashlib.sha256(python_code.encode()).hexdigest()
-                if blob.get("code_hash") != expected_code_hash:
+                code_matches = blob.get("code_hash") == expected_code_hash
+                if not code_matches and not allow_stale_cache:
                     raise PrecompileError(
                         "cache does not match python_code (its code_hash "
                         f"{blob.get('code_hash')!r} != sha256(python_code) "
                         f"{expected_code_hash!r}); the cache and python_code came from "
                         "different precompile() calls. Pair each cache with the "
                         "python_code from the same precompile() call."
+                    )
+                if not code_matches:
+                    log.warning(
+                        "torch.compiler.precompile.load: cache code_hash %r does not "
+                        "match sha256(python_code) %r, but allow_stale_cache=True; "
+                        "exec-ing the edited python_code and priming kernels from the "
+                        "stale cache best-effort. The caller owns the edited source's "
+                        "correctness.",
+                        blob.get("code_hash"),
+                        expected_code_hash,
                     )
                 artifact = blob.get("artifact")
         except PrecompileError:
