@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import math
 import os
+import re
 import sys
 import textwrap
 from itertools import chain, count
@@ -67,6 +68,36 @@ if TYPE_CHECKING:
     _OUTPUT_ARGS_TYPE = list[str | None | list[str | None]]
 
     from ..scheduler import BaseSchedulerNode
+
+
+def _apply_shim_symbol_prefix(name: str) -> str:
+    """Prefix an aoti_torch_* shim identifier per config; no-op when unset.
+
+    Only the codegen fallback-op call names need this Python-side prefixing so
+    they agree with the backend's shim declarations; the bulk of the rename is
+    done by the aoti_torch/c/macros.h macro layer at compile time. Guarded on a
+    non-empty config so default builds are byte-identical.
+    """
+    prefix = config.aot_inductor.shim_symbol_prefix
+    if prefix and name.startswith("aoti_torch_"):
+        return prefix + name
+    return name
+
+
+def _apply_shim_symbol_prefix_in_decl(decl: str) -> str:
+    """Prefix every aoti_torch_* identifier inside a C-shim declaration string.
+
+    custom_ops_to_c_shims values are full extern-"C" declarations (e.g.
+    "AOTITorchError aoti_torch_cuda_foo(...)"), so the model calls them by the
+    prefixed name (see _apply_shim_symbol_prefix in get_c_shim_func_name) but the
+    declaration must be prefixed too, else the call is to an undeclared function.
+    No-op when the prefix is unset. Idempotent: an already-prefixed name is not
+    matched again since the prefix does not itself start with "aoti_torch_".
+    """
+    prefix = config.aot_inductor.shim_symbol_prefix
+    if not prefix:
+        return decl
+    return re.sub(r"\baoti_torch_", prefix + "aoti_torch_", decl)
 
 
 @dataclasses.dataclass
@@ -623,7 +654,10 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 chain(*config.aot_inductor.custom_ops_to_c_shims.values())
             )
             declarations = "\n".join(
-                [f"extern {textwrap.dedent(shim)};" for shim in custom_c_shims]
+                [
+                    f"extern {textwrap.dedent(_apply_shim_symbol_prefix_in_decl(shim))};"
+                    for shim in custom_c_shims
+                ]
             )
             self.prefix.splice(f"""
                 extern "C" {{
@@ -1858,7 +1892,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
     @staticmethod
     def get_c_shim_func_name(kernel: str, device: str) -> str:
         if kernel.startswith("aoti_torch_"):
-            return kernel
+            return _apply_shim_symbol_prefix(kernel)
 
         if "::" not in kernel:
             raise AssertionError(
@@ -1870,7 +1904,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             kernel_suffix = kernel_tokens[-2]
 
         shim_fn = f"aoti_torch_{device}_{kernel_suffix}"
-        return shim_fn
+        return _apply_shim_symbol_prefix(shim_fn)
 
     def generate_c_shim_extern_kernel_call(
         self,

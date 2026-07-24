@@ -2101,6 +2101,13 @@ def get_cpp_torch_device_options(
     libraries_dirs: list[str] = []
     libraries: list[str] = []
     passthrough_args: list[str] = []
+    # Optional aoti_torch_* shim symbol prefix (see config.aot_inductor.
+    # shim_symbol_prefix and aoti_torch/c/macros.h). Empty default appends
+    # nothing, keeping build flags / cache keys byte-identical.
+    if config.aot_inductor.shim_symbol_prefix:
+        definitions.append(
+            " AOTI_SHIM_SYMBOL_PREFIX=" + config.aot_inductor.shim_symbol_prefix
+        )
     if (
         config.is_fbcode()
         and "CUDA_HOME" not in os.environ
@@ -2747,6 +2754,18 @@ class CppBuilder:
 
                 """
             )
+            # The standalone branch intentionally omits the CPU-oriented
+            # `definitions` above, but the aoti_torch_* shim symbol prefix must be
+            # defined here too: codegen bakes the prefixed shim call names into the
+            # .cpp, so without this -D the AOTI runtime headers stay unprefixed and
+            # the model half-renames (unresolved / wrong-bind at load).
+            if config.aot_inductor.shim_symbol_prefix:
+                contents += textwrap.dedent(
+                    f"""
+                    target_compile_definitions({self._target_name} PRIVATE AOTI_SHIM_SYMBOL_PREFIX={config.aot_inductor.shim_symbol_prefix})
+
+                    """
+                )
 
         if device_type == "cuda" and torch.version.hip is None:
             from torch._inductor.codegen.cuda import compile_utils
