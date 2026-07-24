@@ -125,6 +125,16 @@ class StaticallyLaunchedTritonKernel:
         # pyrefly: ignore [missing-attribute]
         self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)
         self._has_tensordesc = False
+
+        # Auto-TMA: the compiler may synthesize recipes that tell the launcher
+        # to build CUtensorMap descriptors at launch time from existing kernel
+        # args.  Recipes are plain dicts and already pickleable.
+        self.auto_tma_recipes: list[dict[str, Any]] = []
+        if hasattr(kernel, "metadata"):
+            recipes = getattr(kernel.metadata, "auto_tma_recipes", None)
+            if recipes:
+                self.auto_tma_recipes = list(recipes)
+
         # pyrefly: ignore [missing-attribute]
         self.arg_tys = self.arg_ty_from_signature(kernel.src)
         self.function: int | None = None  # Loaded by load_kernel(on the parent process)
@@ -349,35 +359,29 @@ class StaticallyLaunchedTritonKernel:
 
         arg_tys = self.arg_tys
 
+        if self.auto_tma_recipes and not is_rocm():
+            # Auto-TMA: pass user args only; C++ builds the full param layout
+            # [user_args, tma_descs, scratch] and constructs CUtensorMap at launch.
+            n_scratch = int(self.has_global_scratch) + int(self.has_profile_scratch)
+            # pyrefly: ignore [bad-argument-type]
+            self.C_impl._launch_kernel_tma(
+                self.function,
+                grid_x,
+                grid_y,
+                grid_z,
+                self.num_warps,
+                self.shared,
+                arg_tys,
+                args,
+                stream,
+                self.auto_tma_recipes,
+                n_scratch,
+            )
+            return
+
         if is_rocm():
-            # ROCm/HIP kernel ABI: The Triton HIP backend ALWAYS includes both
-            # global_scratch and profile_scratch parameters in the kernel signature,
-            # even when the kernel doesn't use them (i.e., when has_*_scratch is False).
-            #
-            # This differs fundamentally from CUDA, where these parameters are only
-            # present in the signature if the corresponding has_*_scratch flag is True.
-            #
-            # The flags indicate whether memory will be allocated/used:
-            # - has_global_scratch: Whether global scratch workspace is needed
-            # - has_profile_scratch: Whether profiling instrumentation is enabled
-            #
-            # However, regardless of flag values, we MUST always pass both parameters
-            # to match the HIP kernel ABI. Passing None is safe:
-            #
-            # - If scratch is not needed (has_*_scratch=False or scratch_size=0):
-            #   The None becomes nullptr, which the kernel never dereferences
-            #
-            # - If scratch is needed (has_*_scratch=True and scratch_size>0):
-            #   The None becomes nullptr initially, but the HIP runtime intercepts
-            #   the kernel launch, allocates the required scratch memory based on
-            #   kernel metadata, and replaces the nullptr with a valid pointer before
-            #   the kernel actually executes
-            #
-            # Not passing both parameters causes segmentation faults because the kernel
-            # expects them at specific positions in the argument array.
             arg_tys = arg_tys + "OO"
             args = (*args, None, None)
-
         else:
             for has_scratch in [self.has_global_scratch, self.has_profile_scratch]:
                 if has_scratch:
@@ -387,8 +391,6 @@ class StaticallyLaunchedTritonKernel:
         if len(args) != len(arg_tys):
             raise AssertionError(f"Expected {len(arg_tys)} args, got {len(args)}")
 
-        # TODO: can handle grid functions here or in C++, so
-        # that we don't need the grid handler above.
         self.C_impl._launch_kernel(
             self.function,
             grid_x,
