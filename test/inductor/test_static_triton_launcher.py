@@ -1164,6 +1164,120 @@ class TestAutoTmaE2E(TestCase):
             f"\n  host-side TMA         = {t_host:.4f} ms (ratio={t_host / t_baseline:.3f})"
         )
 
+    def test_blackwell_ws_persistent_tl_load_template(self):
+        """Verify the tl.load Blackwell WS persistent template produces correct
+        results when auto-TMA promotes the loads."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        cap = torch.cuda.get_device_capability()
+        if cap < (10, 0):
+            self.skipTest(f"Blackwell template needs sm_100+, got sm_{cap[0]}{cap[1]}")
+
+        M, N, K = 512, 512, 512
+        a = torch.randn(M, K, device="cuda", dtype=torch.float16)
+        b = torch.randn(K, N, device="cuda", dtype=torch.float16)
+        expected = a @ b
+
+        torch._dynamo.reset()
+        with (
+            mock.patch.dict(os.environ, {"TRITON_AUTO_TMA": "1"}),
+            torch._inductor.config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "TRITON,ATEN",
+                    "triton.enable_persistent_tma_matmul": True,
+                }
+            ),
+        ):
+
+            @torch.compile
+            def tl_load_mm(x, y):
+                return x @ y
+
+            result = tl_load_mm(a, b)
+
+        torch.testing.assert_close(result, expected, atol=1e-1, rtol=1e-1)
+
+    def test_blackwell_ws_persistent_tl_load_perf(self):
+        """Compare perf: explicit-TMA template vs tl.load auto-TMA template
+        across multiple GEMM sizes. Asserts no regression > 10%."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        cap = torch.cuda.get_device_capability()
+        if cap < (10, 0):
+            self.skipTest(f"Blackwell template needs sm_100+, got sm_{cap[0]}{cap[1]}")
+
+        def bench_gemm(fn, warmup=20, rep=100):
+            for _ in range(warmup):
+                fn()
+            torch.cuda.synchronize()
+            start = [torch.cuda.Event(enable_timing=True) for _ in range(rep)]
+            end = [torch.cuda.Event(enable_timing=True) for _ in range(rep)]
+            for i in range(rep):
+                start[i].record()
+                fn()
+                end[i].record()
+            torch.cuda.synchronize()
+            times = sorted(s.elapsed_time(e) for s, e in zip(start, end))
+            return times[len(times) // 2]
+
+        tma_cfg = {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON,ATEN",
+            "triton.enable_persistent_tma_matmul": True,
+        }
+
+        sizes = [
+            (1024, 1024, 1024),
+            (2048, 2048, 2048),
+            (4096, 4096, 4096),
+            (8192, 8192, 8192),
+            (2048, 4096, 1024),
+            (1024, 16384, 4096),
+        ]
+
+        print(
+            f"\n{'Size':>22s}  {'Explicit TMA':>12s}  {'Auto-TMA':>12s}  {'Ratio':>6s}"
+        )
+        print("-" * 60)
+
+        for M, N, K in sizes:
+            a = torch.randn(M, K, device="cuda", dtype=torch.float16)
+            b = torch.randn(K, N, device="cuda", dtype=torch.float16)
+
+            # 1) Explicit-TMA template
+            torch._dynamo.reset()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TRITON_AUTO_TMA", None)
+                with torch._inductor.config.patch(tma_cfg):
+                    f1 = torch.compile(lambda x, y: x @ y)
+                    f1(a, b)
+                t_explicit = bench_gemm(lambda: f1(a, b))
+
+            # 2) Auto-TMA (tl.load) template
+            torch._dynamo.reset()
+            with (
+                mock.patch.dict(os.environ, {"TRITON_AUTO_TMA": "1"}),
+                torch._inductor.config.patch(tma_cfg),
+            ):
+                f2 = torch.compile(lambda x, y: x @ y)
+                f2(a, b)
+            t_auto = bench_gemm(lambda: f2(a, b))
+
+            ratio = t_auto / t_explicit
+            print(
+                f"{M:>6d}x{N:>5d}x{K:>5d}  "
+                f"{t_explicit:>10.4f}ms  {t_auto:>10.4f}ms  {ratio:>6.3f}"
+            )
+            self.assertLess(
+                ratio,
+                1.10,
+                f"auto-TMA regression > 10% for {M}x{N}x{K}: ratio={ratio:.3f}",
+            )
+
+            del a, b, f1, f2
+            torch.cuda.empty_cache()
+
 
 @requires_gpu_and_triton
 # _FastCudaLauncher hipModuleLaunchKernel path segfaults on ROCm
